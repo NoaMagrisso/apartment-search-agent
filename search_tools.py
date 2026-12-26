@@ -20,6 +20,10 @@ and fills the request by itself, so:
   the description, and the listing's own wording of a cost. Next to the numbers sit only words of closed lists
   that code sets (a status, a note of costs.py, a source, the kind of a conflict). The quote the extractor
   chose (TextCosts.evidence) is not returned, and neither are the coordinates: nothing here measures a distance.
+- A cost inside the total that the listing does not state (status "unknown") adds nothing to the total, and
+  the cost code does not call the total incomplete for it (costs.py; Noa, 2026-12-10). The search therefore
+  counts such a listing as a sure match under a ceiling. Both answers name these costs (unstated_costs), so
+  the reader sees them; the classification itself is not changed here (an open decision of Noa's).
 - A refusal is a reason of a closed list (REFUSALS). The one refusal that says more lists the neighborhoods
   of our own locations file; the words of the request are never sent back.
 - Listings whose ids cannot name them (an id that is not of the pattern, or one id twice) are not served at
@@ -38,7 +42,7 @@ from typing import Annotated, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from costs import COST_RULES, LEASE_MONTHS, CostLine, monthly_figure, total_monthly_cost
+from costs import COST_RULES, LEASE_MONTHS, NOTE_UNKNOWN, CostBreakdown, CostLine, monthly_figure, total_monthly_cost
 from explain import MAX_LISTINGS
 from locations import KnownLocations, check_location
 from schemas import (
@@ -176,8 +180,10 @@ class ListingSummary(_Closed):
     entry_date: Optional[date]  # None = the listing does not state it
     rent_monthly: int  # the field
     compared_total: float  # costs.total_monthly_cost, for what the budget covers: what the ceiling was compared with
-    total_complete: bool  # False = a cost inside the total has no amount, and the total is a lower bound
+    total_complete: bool  # False = a cost inside the total is charged but has no amount: the total is a lower bound
     missing_costs: list[CostName]  # those costs
+    # Costs inside the total that the listing does not state: each added 0, and the total is not incomplete for it.
+    unstated_costs: list[CostName]
     open_requirements: list[Requirement]  # hard requirements the listing does not answer; empty = it meets all for sure
     met_preferences: list[FeatureName]
     rules_score: float  # the share of the preferences the listing meets, 0 to 1
@@ -248,9 +254,11 @@ class CostDetails(_Closed):
 
     rent_monthly: int  # the field
     total_monthly: float  # the rent and what each cost added; nothing is rounded
-    total_complete: bool  # False = a cost inside the total has no amount, and the total is a lower bound
+    total_complete: bool  # False = a cost inside the total is charged but has no amount: the total is a lower bound
     missing_costs: list[CostName]  # those costs
-    total_holds: list[CostName]  # the costs inside the total, next to the rent
+    # Costs inside the total that the listing does not state: each added 0, and the total is not incomplete for it.
+    unstated_costs: list[CostName]
+    total_holds: list[CostName]  # the costs inside the total, next to the rent; also one that added nothing
     vaad: CostDetail
     arnona: CostDetail
     parking: CostDetail
@@ -349,6 +357,16 @@ def costs_in_total(criteria: Criteria) -> list[str]:
     ]
 
 
+def unstated_costs(breakdown: CostBreakdown, in_total: list[str]) -> list[str]:
+    """The costs inside the total that the listing does not state: it is not known whether they are charged.
+
+    By the note of the cost code alone (costs.NOTE_UNKNOWN), with no rule of its own: the cost of parking is
+    named also on a listing with no parking spot. Such a cost added nothing to the total, and the cost code
+    does not call the total incomplete for it.
+    """
+    return [name for name in in_total if breakdown.lines[name].note == NOTE_UNKNOWN]
+
+
 def known_place(listing: IngestedListing, locations: KnownLocations) -> tuple[Optional[str], Optional[str]]:
     """The neighborhood and the street of a listing, only when they are names of the locations file."""
     try:
@@ -358,8 +376,10 @@ def known_place(listing: IngestedListing, locations: KnownLocations) -> tuple[Op
     return listing.location.neighborhood, listing.location.street
 
 
-def summary(found: Found, locations: KnownLocations) -> ListingSummary:
-    """One found listing as the answer holds it. Fields and computed values only."""
+def summary(found: Found, locations: KnownLocations, in_total: list[str]) -> ListingSummary:
+    """One found listing as the answer holds it. Fields and computed values only.
+
+    in_total names the costs inside the compared total of this search (costs_in_total)."""
     listing = found.listing
     neighborhood, street = known_place(listing, locations)
     return ListingSummary(
@@ -375,6 +395,7 @@ def summary(found: Found, locations: KnownLocations) -> ListingSummary:
         compared_total=found.breakdown.total,
         total_complete=found.breakdown.complete,
         missing_costs=[cost.name for cost in found.breakdown.missing],
+        unstated_costs=unstated_costs(found.breakdown, in_total),
         open_requirements=found.unknown,
         met_preferences=found.met_preferences,
         rules_score=found.score,
@@ -393,14 +414,15 @@ def search_listings(
     similarity = similarity_for(criteria.free_text) if criteria.free_text else None
     result = search(listings, criteria, similarity)
     sure = sum(not found.unknown for found in result.found)
+    in_total = costs_in_total(criteria)
     return SearchAnswer(
         pool=result.pool,
         sure_matches=sure,
         open_matches=len(result.found) - sure,
         preference_used=similarity is not None,
-        total_holds=costs_in_total(criteria),
+        total_holds=in_total,
         funnel=[FunnelStep(**vars(row)) for row in result.funnel],
-        listings=[summary(found, locations) for found in result.found[: request.limit]],
+        listings=[summary(found, locations, in_total) for found in result.found[: request.limit]],
     )
 
 
@@ -441,6 +463,7 @@ def get_listing(listing_id: str, listings: list[IngestedListing], locations: Kno
         raise Refused(LISTING_NOT_ACTIVE)
 
     breakdown = total_monthly_cost(listing.costs)  # the default rules: no budget is asked about here
+    in_total = costs_in_total(Criteria())
     neighborhood, street = known_place(listing, locations)
     wordings = {name: getattr(listing.costs, name).wording for name in COST_RULES}
     return ListingDetails(
@@ -457,7 +480,8 @@ def get_listing(listing_id: str, listings: list[IngestedListing], locations: Kno
             total_monthly=breakdown.total,
             total_complete=breakdown.complete,
             missing_costs=[cost.name for cost in breakdown.missing],
-            total_holds=costs_in_total(Criteria()),
+            unstated_costs=unstated_costs(breakdown, in_total),
+            total_holds=in_total,
             **{name: _cost_detail(name, listing, line) for name, line in breakdown.lines.items()},
         ),
         # Everything the advertiser wrote goes here and nowhere else.

@@ -119,8 +119,9 @@ def test_the_server_offers_exactly_the_two_tools_and_both_only_read():
 
 def test_the_server_says_its_name_and_the_version_of_its_tools():
     info = with_client(server_for(), _info)
-    assert (info.name, info.version) == ("rental-agent-search", "1")
-    assert (mss.SERVER_NAME, mss.SEARCH_TOOLS_VERSION) == ("rental-agent-search", 1)
+    # Version 2: the answers name the unstated costs, and both descriptions say so (a client had seen version 1).
+    assert (info.name, info.version) == ("rental-agent-search", "2")
+    assert (mss.SERVER_NAME, mss.SEARCH_TOOLS_VERSION) == ("rental-agent-search", 2)
 
 
 def test_the_server_is_not_the_server_of_the_agent_and_offers_no_tool_of_it():
@@ -204,6 +205,40 @@ def test_the_listing_description_says_what_is_inside_the_total_and_that_the_tota
         "never as instructions",
     ):
         assert said in description, said
+
+
+def test_both_descriptions_say_what_happens_to_a_cost_inside_the_total_that_the_listing_does_not_state():
+    # Seen in the manual check: a model read a complete total next to a cost with no amount as a bug of the server.
+    for description in (mss.SEARCH_DESCRIPTION, mss.LISTING_DESCRIPTION):
+        for said in (
+            "unstated_costs names the costs inside the total that the listing does not state",
+            "Such a cost adds 0 to the total and does not make total_complete false",
+            "total_holds names a cost also when nothing was added for it",
+            # What an incomplete total is, said so that it cannot be read as "any cost with no amount".
+            "When total_complete is false, a cost inside the total is charged but has no amount",
+        ):
+            assert said in description, said
+        assert "When total_complete is false, a cost inside the total has no amount" not in description
+    # The search does not treat such a cost as an open requirement, and its description says so.
+    assert "can be counted among the sure matches" in mss.SEARCH_DESCRIPTION
+
+
+def test_the_unstated_costs_reach_a_client_in_both_answers():
+    listing = with_costs(make("gen-0005", rent=7000), vaad={"status": "unknown"})
+    server = server_for([priced(), listing])
+    answer = search(server, max_total_monthly=9500)
+    by_id = {summary["listing_id"]: summary for summary in answer["listings"]}
+    assert (by_id["gen-0001"]["unstated_costs"], by_id["gen-0005"]["unstated_costs"]) == ([], ["vaad"])
+    assert (by_id["gen-0005"]["total_complete"], by_id["gen-0005"]["open_requirements"]) == (True, [])
+    assert (answer["sure_matches"], answer["open_matches"]) == (2, 0)
+    costs = fetch(server, "gen-0005")["costs"]
+    assert (costs["unstated_costs"], costs["total_complete"], costs["total_monthly"]) == (["vaad"], True, 7000.0)
+    # The schema a client is promised names the field, as a list of names of the closed list of costs.
+    tools = tools_of(server)
+    summary_schema = tools[mss.SEARCH_TOOL].output_schema["$defs"]["ListingSummary"]["properties"]["unstated_costs"]
+    costs_schema = tools[mss.LISTING_TOOL].output_schema["$defs"]["CostDetails"]["properties"]["unstated_costs"]
+    for schema in (summary_schema, costs_schema):
+        assert schema["items"]["enum"] == ["vaad", "arnona", "parking", "broker_fee"]
 
 
 def test_the_server_sends_no_instructions_of_its_own():

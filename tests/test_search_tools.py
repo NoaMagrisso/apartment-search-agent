@@ -258,8 +258,8 @@ def test_a_summary_holds_the_fields_of_the_listing_and_what_the_search_decided()
     assert summary == st.ListingSummary(
         listing_id="gen-0007", city="givatayim", neighborhood="בורוכוב", street="רחוב", rooms=3.5, area_sqm=82,
         floor=2, entry_date=date(2027, 1, 15), rent_monthly=7400, compared_total=7400.0, total_complete=True,
-        missing_costs=[], open_requirements=["must_have:elevator"], met_preferences=["balcony"], rules_score=0.5,
-        similarity=None, rank_score=0.5,
+        missing_costs=[], unstated_costs=["vaad"], open_requirements=["must_have:elevator"],
+        met_preferences=["balcony"], rules_score=0.5, similarity=None, rank_score=0.5,
     )
 
 
@@ -433,7 +433,7 @@ def test_every_active_listing_of_the_saved_corpus_has_a_summary_with_the_amounts
     found = s.search(listings, Criteria()).found
     assert len(found) == 183
     for item in found:
-        summary = st.summary(item, known)
+        summary = st.summary(item, known, st.costs_in_total(Criteria()))
         listing = by_id[summary.listing_id]
         assert summary.rent_monthly == listing.costs.rent_monthly == listing.field_costs.rent_monthly
         assert summary.compared_total == total_monthly_cost(listing.costs).total
@@ -875,8 +875,133 @@ def test_in_the_saved_corpus_the_two_totals_are_equal_under_the_default_rules():
     found = s.search(listings, Criteria()).found
     assert len(found) == 183
     for one in found:
-        summary = st.summary(one, known)
+        summary = st.summary(one, known, st.costs_in_total(Criteria()))
         costs = st.get_listing(summary.listing_id, listings, known).costs
         assert (costs.total_monthly, costs.total_complete, costs.missing_costs) == (
             summary.compared_total, summary.total_complete, summary.missing_costs,
         )
+
+
+# === after the manual check in Claude Desktop: a cost inside the total that the listing does not state ===
+# The cost code adds nothing for a cost whose status is "unknown" and does not call the total incomplete
+# (costs.py, Noa 2026-12-10), and the search counts such a listing as a sure match. The answers name these
+# costs, so that a reader sees them. Nothing of the classification changes here.
+
+UNSTATED = {"status": "unknown"}
+ALL_UNSTATED = {name: UNSTATED for name in COST_RULES}
+
+
+def test_a_cost_inside_the_total_that_the_listing_does_not_state_is_named_and_changes_nothing_else():
+    stated = with_costs(make("gen-0001", rent=7000), vaad=VAAD)
+    unstated = with_costs(make("gen-0002", rent=7000), vaad=UNSTATED)
+    answer = run([stated, unstated], max_total_monthly=8000)
+    by_id = {summary.listing_id: summary for summary in answer.listings}
+    assert (by_id["gen-0001"].unstated_costs, by_id["gen-0002"].unstated_costs) == ([], ["vaad"])
+    # Nothing was added for it, the total is not called incomplete, and the budget is not left open.
+    summary = by_id["gen-0002"]
+    assert (summary.compared_total, summary.total_complete, summary.missing_costs) == (7000.0, True, [])
+    assert summary.open_requirements == []
+    assert (answer.sure_matches, answer.open_matches) == (2, 0)
+    # The cost is named as inside the total although nothing was added for it.
+    assert "vaad" in answer.total_holds
+
+
+@pytest.mark.parametrize(
+    ("covers", "expected"),
+    [
+        (None, ["vaad", "parking", "broker_fee"]),
+        ("vaad", ["vaad", "parking", "broker_fee"]),
+        ("rent_only", ["parking", "broker_fee"]),
+        ("arnona", ["arnona", "parking", "broker_fee"]),
+        ("vaad_and_arnona", ["vaad", "arnona", "parking", "broker_fee"]),
+    ],
+)
+def test_only_a_cost_inside_the_compared_total_is_named_as_unstated(covers, expected):
+    listing = with_costs(make("gen-0001", rent=7000), **ALL_UNSTATED)
+    answer = run([listing], budget_includes=covers)
+    [summary] = answer.listings
+    # No cost of this listing is stated, so every cost inside the total is named, and no cost outside it.
+    assert summary.unstated_costs == expected == answer.total_holds
+    assert (summary.compared_total, summary.total_complete, summary.missing_costs) == (7000.0, True, [])
+
+
+@pytest.mark.parametrize(
+    "stated",
+    [{"status": "included"}, {"status": "none"}, {"status": "extra", "amount": 300}, {"status": "extra"}],
+)
+def test_a_cost_that_the_listing_states_is_never_named_as_unstated(stated):
+    listing = with_costs(make("gen-0001", rent=7000), vaad=stated, parking=stated)
+    [summary] = run([listing]).listings
+    assert summary.unstated_costs == []
+    assert fetch("gen-0001", listing).costs.unstated_costs == []
+
+
+def test_a_charge_with_no_amount_is_a_missing_cost_and_not_an_unstated_one():
+    listing = with_costs(make("gen-0001", rent=7000), vaad={"status": "extra"}, parking=UNSTATED)
+    [summary] = run([listing]).listings
+    assert (summary.total_complete, summary.missing_costs, summary.unstated_costs) == (False, ["vaad"], ["parking"])
+    costs = fetch("gen-0001", listing).costs
+    assert (costs.total_complete, costs.missing_costs, costs.unstated_costs) == (False, ["vaad"], ["parking"])
+
+
+def test_an_unstated_cost_is_named_by_the_note_of_the_cost_code_alone():
+    # No rule of its own: the cost of parking is named also on a listing with no parking spot (Noa, 2026-12-26).
+    listing = with_costs(make("gen-0001", rent=7000, parking_spots=0), parking=UNSTATED)
+    assert listing.details.parking_spots == 0
+    [summary] = run([listing]).listings
+    assert summary.unstated_costs == ["parking"]
+    breakdown = total_monthly_cost(listing.costs)
+    assert summary.unstated_costs == [name for name, line in breakdown.lines.items() if line.note == c.NOTE_UNKNOWN]
+
+
+def test_a_listing_names_its_unstated_costs_under_the_default_rules():
+    listing = with_costs(make("gen-0001", rent=7000), vaad=UNSTATED, arnona=UNSTATED, parking=PARKING)
+    costs = fetch("gen-0001", listing).costs
+    # The arnona is not stated either, but it is outside the total: its own line says so, and it is not named.
+    assert costs.unstated_costs == ["vaad"]
+    assert (costs.arnona.status, costs.arnona.note) == ("unknown", c.NOTE_UNKNOWN)
+    assert (costs.vaad.status, costs.vaad.monthly, costs.vaad.added_to_total, costs.vaad.note) == (
+        "unknown", None, 0.0, c.NOTE_UNKNOWN,
+    )
+    assert (costs.total_monthly, costs.total_complete, costs.missing_costs) == (7400.0, True, [])
+    assert "vaad" in costs.total_holds
+    [summary] = run([listing]).listings
+    assert summary.unstated_costs == costs.unstated_costs
+
+
+def test_the_unstated_costs_are_names_of_the_closed_list_of_costs():
+    for model in (st.ListingSummary, st.CostDetails):
+        assert model.model_fields["unstated_costs"].annotation == list[st.CostName]
+
+
+def test_the_unstated_costs_of_the_saved_corpus():
+    from ingest import load_ingested
+    from locations import load_locations
+
+    listings = load_ingested(ROOT / "ingested" / "seed-2126-text-v1")
+    known = load_locations(ROOT / "data" / "locations.json")
+    by_id = {listing.listing_id: listing for listing in listings}
+    found = s.search(listings, Criteria()).found
+    summaries = [st.summary(one, known, st.costs_in_total(Criteria())) for one in found]
+    assert len(summaries) == 183
+    for summary in summaries:
+        costs = st.get_listing(summary.listing_id, listings, known).costs
+        assert costs.unstated_costs == summary.unstated_costs
+        assert not set(summary.unstated_costs) & set(summary.missing_costs)
+    named = [name for summary in summaries for name in summary.unstated_costs]
+    assert sum(bool(summary.unstated_costs) for summary in summaries) == 28
+    assert (named.count("vaad"), named.count("parking"), named.count("broker_fee"), named.count("arnona")) == (13, 16, 0, 0)
+    # Known noise: the cost of parking is not stated on listings that have no parking spot.
+    no_spot = [
+        one for one in summaries if "parking" in one.unstated_costs and by_id[one.listing_id].details.parking_spots == 0
+    ]
+    assert len(no_spot) == 9
+    # The listing of the manual check: a sure match under a ceiling of 9,000 whose building fee is not stated.
+    request = st.SearchRequest(cities=["givatayim"], rooms_min=3, rooms_max=3, max_total_monthly=9000, limit=10)
+    answer = st.search_listings(request, listings, known, never_asked)
+    assert (answer.sure_matches, answer.open_matches) == (7, 0)
+    assert {summary.listing_id: summary.unstated_costs for summary in answer.listings if summary.unstated_costs} == {
+        "gen-0055": ["vaad"]
+    }
+    seen = next(summary for summary in answer.listings if summary.listing_id == "gen-0055")
+    assert (seen.compared_total, seen.total_complete, seen.missing_costs, seen.open_requirements) == (7750.0, True, [], [])

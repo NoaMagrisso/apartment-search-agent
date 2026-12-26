@@ -3,11 +3,18 @@
 No subprocess, no network, no model: the embedding model is the fake one (fake_encoder.py), and the saved
 index is one the test builds in a temporary directory. Made-up listings, plus one check that the server loads
 over the saved ingested corpus. The file needs the MCP SDK; without it the whole file is skipped.
+
+The one exception is the last test, marked `subprocess`: it starts the real server as a child process over
+stdio, with the real local embedding model (no network: HF_HUB_OFFLINE=1). It is left out of the default run
+(pytest.ini) and of CI, and prints how long the server took to start:
+    python -m pytest -m subprocess -s tests/test_mcp_search_server.py
 """
 
+import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -146,7 +153,6 @@ def test_the_search_description_says_what_filters_what_only_orders_and_where_the
     description = mss.SEARCH_DESCRIPTION
     for said in (
         "synthetic",
-        "nice_to_have and preference",
         "funnel",
         "computed in code from the stored fields of the listing",
         # Said as it is: a cost that only the text states was read from the text at ingest, not by the tool.
@@ -158,6 +164,29 @@ def test_the_search_description_says_what_filters_what_only_orders_and_where_the
         mss.LISTING_TOOL,
     ):
         assert said in description, said
+
+
+def test_the_search_description_says_what_each_field_of_the_request_does_and_is_true_for_every_field():
+    description = mss.SEARCH_DESCRIPTION
+    # Every field is named, so a field that is added to the request cannot be left out of the description.
+    for name in st.SearchRequest.model_fields:
+        assert name in description, name
+    assert (
+        "cities, neighborhoods, rooms_min, rooms_max, max_total_monthly, min_area_sqm, entry_by and must_have are "
+        "hard requirements"
+    ) in description
+    # The other four are not requirements, and the description does not call them so.
+    assert "budget_includes says which costs max_total_monthly is compared with" in description
+    assert "nice_to_have and preference only change the order of the list" in description
+    assert "limit only cuts the list" in description
+    assert "Every field of the request is a hard requirement" not in description
+
+
+def test_the_search_description_says_what_to_do_when_nothing_is_found():
+    assert (
+        "In that case show the user the counts of the funnel and ask which requirement to loosen, instead of "
+        "loosening one on your own."
+    ) in mss.SEARCH_DESCRIPTION
 
 
 def test_the_listing_description_says_what_is_inside_the_total_and_that_the_total_of_a_search_can_differ():
@@ -539,3 +568,115 @@ def test_the_server_file_never_builds_or_saves_an_index_and_reads_no_environment
     code = source.split('"""', 2)[2]  # everything after the opening description of the file
     for never in ("build_index(", "save_index(", "load_or_build_index", "mkdir", "write_", "environ", "getenv", "print("):
         assert never not in code, never
+
+
+# --- the real server as a child process, over stdio, with the real local embedding model ---
+
+STARTUP_LIMIT_SECONDS = 300  # only so that a server that never answers ends the test; not a measured bound
+
+
+@pytest.mark.subprocess
+def test_the_search_server_as_a_subprocess_over_stdio_with_the_local_embedding_model(tmp_path):
+    """Starts `python mcp_search_server.py` as a child process. The only test that loads the real embedding model.
+
+    Needs requirements-embeddings.txt, the model in the local Hugging Face cache and the saved index (index/ is
+    outside git); without one of them the test is skipped and says which. No network: HF_HUB_OFFLINE=1.
+    """
+    from mcp import StdioServerParameters, stdio_client
+
+    from locations import load_locations
+
+    ingested_dir, index_dir = ROOT / "ingested" / "seed-2126-text-v1", ROOT / "index" / "seed-2126-text-v1"
+    if importlib.util.find_spec("sentence_transformers") is None:
+        pytest.skip("sentence-transformers is not installed (requirements-embeddings.txt)")
+    if not (index_dir / "index.json").exists():
+        pytest.skip(f"no saved index at {index_dir}; build it once with: python eval_retrieval.py")
+
+    listings = ingest.load_ingested(ingested_dir)
+    known = load_locations(ROOT / "data" / "locations.json")
+    request = {"cities": ["givatayim"], "rooms_min": 3, "rooms_max": 3, "limit": 10}
+    expected = st.search_listings(st.SearchRequest(**request), listings, known, never_asked)
+    # The check needs a search whose whole result fits in the limit: a preference reorders everything that
+    # was found, so with more listings than the limit it also changes which of them are returned.
+    assert 1 < expected.sure_matches + expected.open_matches <= st.MAX_LIMIT
+    first_id = expected.listings[0].listing_id
+    first = next(listing for listing in listings if listing.listing_id == first_id)
+    archived = next(listing for listing in listings if listing.publication.status == "archived")
+    before = {directory: files_under(directory) for directory in (ingested_dir, index_dir)}
+    log = tmp_path / "server.log"
+    seconds = {}
+
+    async def run():
+        # The working directory is not the repo: an MCP client starts the server from a directory of its own.
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=["-X", "utf8", str(ROOT / "mcp_search_server.py")],
+            cwd=str(tmp_path),
+            env={"HF_HUB_OFFLINE": "1"},  # over the SDK's short list of inherited variables: no API key in the process
+        )
+        with open(log, "w", encoding="utf-8") as errlog, anyio.fail_after(STARTUP_LIMIT_SECONDS):
+            started = time.perf_counter()
+            async with Client(stdio_client(parameters, errlog=errlog)) as client:
+                seconds["startup"] = time.perf_counter() - started  # from starting the process to its answer to initialize
+                info = client.server_info
+                assert (info.name, info.version) == (mss.SERVER_NAME, str(mss.SEARCH_TOOLS_VERSION))
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                assert list(tools) == list(mss.TOOLS)
+                assert tools[mss.SEARCH_TOOL].description == mss.SEARCH_DESCRIPTION
+                assert tools[mss.LISTING_TOOL].description == mss.LISTING_DESCRIPTION
+
+                # A search with no preference: the same answer as the shared code gives in this process.
+                started = time.perf_counter()
+                plain = await client.call_tool(mss.SEARCH_TOOL, {"request": request})
+                seconds["search"] = time.perf_counter() - started
+                assert not plain.is_error, plain.content
+                assert st.SearchAnswer.model_validate(plain.structured_content) == expected
+
+                # A search with a preference: the real embedding model runs, and only the order may change.
+                for run_name in ("first search with a preference", "second search with a preference"):
+                    started = time.perf_counter()
+                    ranked = await client.call_tool(mss.SEARCH_TOOL, {"request": {**request, "preference": "דירה שקטה"}})
+                    seconds[run_name] = time.perf_counter() - started
+                    assert not ranked.is_error, ranked.content
+                    answer = st.SearchAnswer.model_validate(ranked.structured_content)
+                    assert answer.preference_used is True
+                    assert sorted(l.listing_id for l in answer.listings) == sorted(l.listing_id for l in expected.listings)
+                    assert (answer.pool, answer.sure_matches, answer.open_matches, answer.funnel) == (
+                        expected.pool, expected.sure_matches, expected.open_matches, expected.funnel,
+                    )
+                    assert all(l.similarity is not None and -1.0 <= l.similarity <= 1.0 for l in answer.listings)
+                    assert len({l.similarity for l in answer.listings}) > 1  # the model tells the listings apart
+                    by_id = {l.listing_id: l for l in expected.listings}
+                    for found in answer.listings:  # every amount is the one of the search with no preference
+                        assert (found.rent_monthly, found.compared_total) == (
+                            by_id[found.listing_id].rent_monthly, by_id[found.listing_id].compared_total,
+                        )
+
+                # One listing: Hebrew through the pipe, as it is saved.
+                started = time.perf_counter()
+                one = await client.call_tool(mss.LISTING_TOOL, {"listing_id": first_id})
+                seconds["get_listing"] = time.perf_counter() - started
+                assert not one.is_error, one.content
+                assert st.ListingDetails.model_validate(one.structured_content) == st.get_listing(first_id, listings, known)
+                assert one.structured_content["advertiser_text"]["text"] == first.owner_description
+
+                # Refusals, with the Hebrew names of our own locations file through the pipe.
+                refused = await client.call_tool(mss.SEARCH_TOOL, {"request": {"neighborhoods": ["שכונה שאין"]}})
+                assert error_text(refused) == refusal(
+                    mss.SEARCH_TOOL,
+                    f"{st.PLACE_NOT_IN_DATA}: the neighborhoods of the data are {st.known_neighborhoods(known)}",
+                )
+                refused = await client.call_tool(mss.SEARCH_TOOL, {"request": {"preference": "quiet"}})
+                assert error_text(refused) == refusal(mss.SEARCH_TOOL, st.PREFERENCE_NOT_HEBREW)
+                refused = await client.call_tool(mss.LISTING_TOOL, {"listing_id": archived.listing_id})
+                assert error_text(refused) == refusal(mss.LISTING_TOOL, st.LISTING_NOT_ACTIVE)
+                assert (await client.call_tool("create_visit_event", {"request": {}})).is_error  # no tool that writes
+
+    anyio.run(run)
+
+    # The server only read: the listings and the index are as they were, and its working directory holds only the log.
+    assert {directory: files_under(directory) for directory in before} == before
+    assert [path.name for path in tmp_path.iterdir()] == ["server.log"]
+    for name, value in seconds.items():
+        print(f"\nmeasured: {name}: {value:.2f} s", end="")
+    print(f"\nserver log (stderr): {log.stat().st_size} bytes")

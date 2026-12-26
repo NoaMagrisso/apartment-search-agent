@@ -824,3 +824,59 @@ def test_every_listing_of_the_saved_corpus_is_answered_with_the_amounts_of_the_c
         assert listing.text_costs.evidence == "" or listing.text_costs.evidence not in outside_the_advertiser_text(details)
         answered += 1
     assert (answered, len(listings)) == (183, 200)
+
+
+# === step 3: two points of the review of step 2 ===
+
+
+def test_a_later_entry_date_that_is_said_to_be_flexible_is_kept_as_open_and_the_request_says_so():
+    listings = [
+        make("gen-0001", entry_date=date(2027, 1, 1)),
+        make("gen-0002", entry_date=date(2027, 3, 1)),
+        make("gen-0003", entry_date=date(2027, 3, 1), entry_flexible="yes"),
+        make("gen-0004", entry_date=None),
+    ]
+    answer = run(listings, entry_by="2027-02-01", limit=10)
+    assert {summary.listing_id: summary.open_requirements for summary in answer.listings} == {
+        "gen-0001": [],
+        "gen-0003": ["entry_by"],
+        "gen-0004": ["entry_by"],
+    }
+    # The model that fills the request is told both ways a listing stays open: no date, and a later date that is flexible.
+    description = st.SearchRequest.model_fields["entry_by"].description
+    assert "A listing that does not state its entry date is kept, and named as open." in description
+    assert "A listing with a later date that says the date is flexible is also kept, and named as open." in description
+
+
+def test_the_total_of_a_listing_is_the_compared_total_of_a_search_that_does_not_say_what_the_budget_covers():
+    listing = priced()
+    costs = fetch("gen-0001", listing).costs
+    answer = run([listing])
+    [summary] = answer.listings
+    assert costs.total_monthly == summary.compared_total == 7800 + 300 + 400 + 650  # the rent, vaad, parking, broker fee / 12
+    assert costs.total_holds == answer.total_holds == ["vaad", "parking", "broker_fee"]
+    assert (costs.total_complete, costs.missing_costs) == (summary.total_complete, summary.missing_costs)
+
+
+@pytest.mark.parametrize(("covers", "difference"), [("vaad", 0), ("rent_only", -300), ("vaad_and_arnona", 300)])
+def test_a_search_that_says_what_the_budget_covers_can_compare_a_total_that_get_listing_does_not_show(covers, difference):
+    # A known limit: get_listing takes no budget_includes and always uses the default rules of costs.py.
+    listing = priced()
+    [summary] = run([listing], budget_includes=covers).listings
+    assert summary.compared_total == fetch("gen-0001", listing).costs.total_monthly + difference
+
+
+def test_in_the_saved_corpus_the_two_totals_are_equal_under_the_default_rules():
+    from ingest import load_ingested
+    from locations import load_locations
+
+    listings = load_ingested(ROOT / "ingested" / "seed-2126-text-v1")
+    known = load_locations(ROOT / "data" / "locations.json")
+    found = s.search(listings, Criteria()).found
+    assert len(found) == 183
+    for one in found:
+        summary = st.summary(one, known)
+        costs = st.get_listing(summary.listing_id, listings, known).costs
+        assert (costs.total_monthly, costs.total_complete, costs.missing_costs) == (
+            summary.compared_total, summary.total_complete, summary.missing_costs,
+        )

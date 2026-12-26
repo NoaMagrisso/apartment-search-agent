@@ -135,7 +135,8 @@ class SearchRequest(_Closed):
         None,
         description=(
             "The user must be able to move in on or before this date (YYYY-MM-DD). A listing that does not state "
-            "its entry date is kept, and named as open."
+            "its entry date is kept, and named as open. A listing with a later date that says the date is flexible "
+            "is also kept, and named as open."
         ),
     )
     must_have: list[FeatureName] = Field(

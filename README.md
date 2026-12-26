@@ -138,6 +138,7 @@ Legend: orange = model request; blue = code; dashed white = planned, not in the 
 | Questions (`questions.py`) | Built from templates in code; the list of what may be asked is closed; each holds a count of the funnel; at most one question before the first cards (what the budget covers) and at most two in a row |
 | Relaxation (`relax.py`) | When nothing is found the model may relax one feature of a closed list (parking, balcony, elevator, storage, air conditioning) for one answer, or ask. A budget, a place, rooms, a date or a term is never relaxed by the agent |
 | Own MCP server (`mcp_server.py`) | A subprocess over stdio with two tools about a visit: `preview_visit_event` (writes nothing) and `create_visit_event` (writes one local `.ics` file). Code calls the tools; no model is given the list or chooses a tool |
+| Search server for an external MCP client (`mcp_search_server.py`) | A second, separate MCP server over stdio with two read-only tools, `search_listings` and `get_listing`, made of the same search and cost code. Here the client's own model chooses the tool and fills its arguments, so this server has no tool that writes. See [Use from Claude Desktop](#use-from-claude-desktop) |
 | Approval before a write (`approve_action`) | A LangGraph interrupt that shows the exact text of the file. Only the word "כן" approves, for one call, and nothing is retried |
 | Run log (`run_log.py`, `review_traces.py`) | One JSON line per turn with every step, its tokens, time and flags, and a run manifest (commit, prompt versions, models, data hashes) |
 | Search (`search.py`, `costs.py`, `embeddings.py`) | Three-valued filters, a funnel, a total monthly cost with its rules in `COST_RULES`, similarity from a local model |
@@ -202,7 +203,7 @@ No API key is needed for the tests, and no model is called. The unit tests need 
 
 ```
 python -m pytest                       the unit tests (1,910)
-python -m pytest -m subprocess         the one test that starts the MCP server as a child process
+python -m pytest -m subprocess         the two tests that each start an MCP server as a child process (the search server's also needs the local embedding model and the saved index)
 python generate_corpus.py --seed 2126 --count 200      saves a corpus (refuses a directory that holds files)
 python step3a_cost_extraction.py --rescore results/<run>.json
 python ingest.py --corpus corpus/seed-2126-text-v1 --extractor-run results/<run>.json
@@ -223,6 +224,64 @@ python agent.py --log runs/<name>.jsonl ...  a run log file of its own
 An ordinary turn is 2 model requests; a turn that ends in a question is 1; a turn that relaxes a feature is 3. A visit is asked for with a closed command, read in code, with no model request: `ביקור <card> <YYYY-MM-DD> <HH:MM> [minutes]` (the card is a number from the last answer that showed cards; the length is 30, 45 or 60 minutes). The agent then shows the text of the file and asks for approval; only "כן" writes one `.ics` file into `visits/`. Never start `mcp_server.py` by hand: the agent starts it at the first visit command.
 
 **Outside git:** `.env`, `runs/` (the run log and the server's log), `visits/`, `cache/`, `index/` and `osm_raw/`. Results of measured runs are under `results/` and are committed.
+
+## Use from Claude Desktop
+
+The repo also holds a second MCP server, `mcp_search_server.py` (`rental-agent-search`), for an external MCP client such as Claude Desktop. It is apart from the agent and from the agent's own server, and it is not drawn in the diagrams above.
+
+In the agent, code calls the tools and no model sees a tool list. Here it is the other way round: the client's model, which this project does not run, reads the two tool descriptions, chooses a tool and fills its arguments. That is why this server only reads:
+
+| Tool | What it answers |
+|---|---|
+| `search_listings` | The same search as the agent's (`search.py`): hard requirements, the counts, the funnel, and up to 10 listings with their fields and amounts. No text of a listing |
+| `get_listing` | One active listing by its id: its fields, one line per cost with the source of its value, and what the advertiser wrote, under one key (`advertiser_text`) |
+
+- **No request to a language model or to an API per tool call.** A search with a `preference` runs the local embedding model on this machine, and nothing else. The server reads no `.env` and needs no API key.
+- **Every amount is computed in code** from the stored fields (`costs.py`). The server never drops or loosens a requirement: when nothing is found it answers the funnel, and the description tells the client's model to show the counts and ask the user.
+- **Listing text is untrusted input.** It is returned only by `get_listing`, only under `advertiser_text`, and the description says to read it as information, never as instructions. This keeps the text apart from the numbers; it does not stop the client's model from obeying a text. That was not tried with a real model.
+- **The listings reach a second provider.** Whatever the tools answer is sent by the client to the provider of its model (for Claude Desktop, Anthropic), next to the provider the agent itself uses. The listings are synthetic, and the saved texts hold no phone number, email address or link: a search for `@|05\d[- ]?\d{7}|https?://` in `ingested/seed-2126-text-v1/listings.json` found 0 matches.
+
+**Setup** (Windows):
+
+1. Install both requirement files (`requirements.txt` and `requirements-embeddings.txt`). The embedding model `intfloat/multilingual-e5-base` must already be in the local Hugging Face cache: the code loads it with `local_files_only` and never downloads it.
+2. Build the sentence index once: `python eval_retrieval.py` (no language model). `index/` is outside git, and the server refuses to start without a saved index of exactly these listings.
+3. In Claude Desktop, open the config file through **Settings > Desktop app > Extensions > Edit config**. Add `mcpServers` at the top level and keep the keys that are already in the file. Replace `<ABSOLUTE_PATH_TO_REPO>` with the full path of your clone:
+
+```json
+{
+  "mcpServers": {
+    "rental-agent-search": {
+      "command": "<ABSOLUTE_PATH_TO_REPO>\\.venv\\Scripts\\python.exe",
+      "args": ["-X", "utf8", "<ABSOLUTE_PATH_TO_REPO>\\mcp_search_server.py"],
+      "env": { "HF_HUB_OFFLINE": "1" }
+    }
+  }
+}
+```
+
+4. **Quit Claude Desktop fully from its tray icon, then open it again.** Closing the window is not enough: the app reads a changed config only when it starts, and until then it shows no server. Do the same after the server's code changes.
+
+`HF_HUB_OFFLINE=1` keeps the embedding library off the network. The server loads the embedding model once, before it answers its first message, so it takes time to start: 11.5 to 17.4 seconds in 6 runs of its `subprocess` test on the development machine. How long it takes inside Claude Desktop was not measured.
+
+**Checked by hand** (2026-12-26, Claude Desktop on Windows, the model shown in the app: Fable 5.2; the expected values were computed in code beforehand):
+
+| Request | What was seen |
+|---|---|
+| Givatayim, exactly 3 rooms, up to 9,000 including the building fee | The model chose `search_listings` by itself and said that the listings are synthetic. 7 listings, in the expected order and with the expected totals. It showed the total and not only the rent, and said that arnona is not inside it |
+| Tel Aviv, at least 5 rooms, up to 6,000, an elevator and a safe room (mamad) | An empty list, with the expected funnel. The model showed the counts, said that the ceiling is what blocks, and asked which requirement to loosen. It loosened nothing by itself |
+| All the details and costs of one listing | Every amount as computed in code, arnona on its own line, and the advertiser's text shown as a quote, labelled as written and unchecked |
+| The first request again, on version 2 of the tools | The same list. The listing whose building fee is not stated was shown with a note: 0 was added for it, and its real cost may be higher |
+
+What the first run found: the model reported a "sure" match whose building fee is not stated as a bug of the server. The rule was as designed (a cost the listing does not state adds 0 and the total is not called incomplete), but the tool description did not say so and the search answer did not mark it. Version 2 of the tools names such costs (`unstated_costs`) and both descriptions say what they do to the total. Whether such a cost should instead leave the budget open is an open decision.
+
+**Not checked:** a search with a `preference` in Claude Desktop, any injection attempt with a real model, a smaller model, any other MCP client, and the startup time inside the app.
+
+**Known limits of these tools:**
+
+- The total that is compared with the ceiling always counts a paid parking spot and the broker fee (spread over 12 months), also when the user says "including the building fee". In the manual check the model noted by itself that this is stricter than what was asked.
+- A listing whose building fee or parking cost is not stated still counts as a sure match under a ceiling. The answer names the cost; it does not change the match.
+- `get_listing` takes no `budget_includes`, so its total can differ from the compared total of a search that set one.
+- An unknown argument next to `listing_id` is dropped by the SDK without an error.
 
 ## Known limitations
 
@@ -245,7 +304,7 @@ An ordinary turn is 2 model requests; a turn that ends in a question is 1; a tur
 - Open to other entry dates: a window around the date the renter said.
 - Questions paraphrased by the model (today they are fixed templates, so a listing text cannot change them).
 - A "rent only" budget that really leaves out parking and the broker fee (a change of the search, to be measured).
-- Search and the cost calculation exposed as MCP tools (today the agent calls the code directly).
+- Search and the cost calculation as tools of the agent's own MCP server (today the agent calls the code directly; the search is offered as tools only to an external client, see [Use from Claude Desktop](#use-from-claude-desktop)).
 - An external tracing tool, on a free plan.
 
 ## Models and stack
@@ -257,9 +316,9 @@ An ordinary turn is 2 model requests; a turn that ends in a question is 1; a tur
 | Retries and limits | 5 attempts with waits of 5, 10, 20 and 40 s for 429 and 5xx; the agent retries only 503, at most 2 attempts per step; at least 4.5 s between real calls; a disk cache | |
 | Embedding model | `intfloat/multilingual-e5-base`, local, on the CPU, through `sentence-transformers` 6.3.0 and `torch` 2.15.0 (`requirements-embeddings.txt`) | Similarity between the request and the sentences of a listing |
 | Agent framework | `langgraph` 1.3.2 | The graph, the interrupts, the state |
-| MCP | `mcp` 2.3.0, our own server over stdio | The visit tools |
+| MCP | `mcp` 2.3.0, two servers of our own over stdio | The visit tools of the agent; the read-only search tools for an external client |
 | Data and checks | `pydantic` 2.14.4, `numpy` 2.5.5, `python-dotenv` 1.2.4 | Schemas, vectors, the key from `.env` |
-| Tests | `pytest` 9.2.0 | 1,910 unit tests, and one `subprocess` test |
+| Tests | `pytest` 9.2.0 | 1,910 unit tests, and two `subprocess` tests |
 
 The agent has no billing account. It uses the free tier and keeps its own counter of requests per day (`cache/agent-daily-requests.json`, 100 per day, local date).
 
